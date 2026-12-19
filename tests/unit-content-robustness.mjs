@@ -5,8 +5,8 @@ import './bootstrap.cjs';
 //      （审查 no-fetch-timeout-hangs-scrape-queue：一个挂住的正文会堵死整条串行抓取队列）
 //   E  端到端：Steam 详情正文挂住 → 该条按「详情失败」跳过、其余照常入库，scrape 按时回复。
 //   L  readListParam：?list= 归一后为空 / 不认识 → 返回空数组，不再悄悄抓默认板块记到这条订阅下
-//      （审查 list-param-silent-default-fallback）。本文件覆盖 My Drama 主站与 fandom、NetShort、
-//      DramaShorts；FlickReels / ShortMax / Shortical / PinesDramas 各在自己的套件里（夹具在那边）。
+//      （审查 list-param-silent-default-fallback）。本文件覆盖 My Drama 主站、NetShort、DramaShorts；
+//      My Drama fandom / FlickReels / ShortMax / Shortical / PinesDramas 各在自己的套件里（夹具在那边）。
 //   B  抓取按钮：样式只在 content.css（不写内联样式、不用 JS 模拟 :hover），文案走 textContent
 //      （审查 button-style-duplicated-dead-css）。
 //   S  批次 E 清理的源码守卫：卡片骨架、DOMParser、中文判据、与后台共用的采集口径各只剩一份
@@ -274,28 +274,8 @@ const mdDocument = baseDocument({
 }
 
 // ---------- L2：My Drama fandom 子域 ----------
-const FANDOM = 'https://fandom.my-drama.com/';
-const ARTICLES = 'li.wp-block-post';
-const TRENDING = '#modal-2-content .wp-block-navigation-submenu';
-{
-  const { queried } = await runScenario({ href: FANDOM });
-  check('L2a fandom 无 ?list= → 首页文章流（夹具自检）', queried.includes(ARTICLES) && !queried.includes(TRENDING), show(queried));
-}
-{
-  const { queried } = await runScenario({ href: `${FANDOM}?list=trending` });
-  check('L2b fandom ?list=trending → Most Trending 菜单', queried.includes(TRENDING) && !queried.includes(ARTICLES), show(queried));
-}
-{
-  const mark = warnings.length;
-  const { queried, response } = await runScenario({ href: `${FANDOM}?list=trending_now` });
-  check('L2c fandom ?list=trending_now 不再被 /list=trending/ 前缀误命中，也不退回文章流 → 0 条',
-    response?.success === true && !queried.includes(TRENDING) && !queried.includes(ARTICLES), show(queried));
-  check('L2d 同上：打出点名坏值的告警', warnedAbout(mark, 'trending_now'), show(warnings.slice(mark)));
-}
-{
-  const { queried } = await runScenario({ href: `${FANDOM}?list=best` });
-  check('L2e fandom 不认识的 ?list= 值 → 不退回首页文章流', !queried.includes(TRENDING) && !queried.includes(ARTICLES), show(queried));
-}
+// v1.8.19 fandom 改版成 Next.js 新站后，板块选择改按 h2#<板块键>-title 定位，?list= 坏值零条、点名告警、
+// 不退回默认板块这几条移到 unit-mydrama-fandom（L6 / L6b / L7，用 dom-fixture 真元素树）。
 
 // ---------- L3：NetShort（flight 板块按名字归一化） ----------
 const nsItem = (id, title) => ({ shortPlayId: id, shortPlayName: title, shortPlayNameUrl: `/episode/x-${id}`, shortPlayCover: 'c', shotIntroduce: 'i', labelList: [] });

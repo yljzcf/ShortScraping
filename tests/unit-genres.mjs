@@ -527,37 +527,43 @@ check('M4 已有 genres 的 MyDrama 存量条目零详情请求', mdDetailFetche
 // ---------- 场景 10（v1.5.5）：fandom 首见条目映射当时经后台代理补采 genres ----------
 // fandom 子域 content script 直连主站被页面 CORS 拦（/video/ 响应无 ACAO 头），
 // 改发 fetchDetailHtml 消息由后台 SW 代理取播放页 HTML、本地 DOMParser 解析 JSON-LD。
+// v1.8.19 起 fandom 是 Next.js 新站：首页板块 h2#<板块键>-title + article 卡片，卡片链到 fandom
+// 自己的影评页（相对路径），列表与文章页用 dom-fixture 真元素树；主站播放页仍是桩（mdDetailDoc）。
+// 板块选择、映射判据、卡片字段的细节在 unit-mydrama-fandom，这里只守 genres 与代理请求的口径。
 const fandomLocation = { href: 'https://fandom.my-drama.com/', hostname: 'fandom.my-drama.com', pathname: '/', search: '', origin: 'https://fandom.my-drama.com' };
 const fandomSubscription = { urlPattern: 'https://fandom.my-drama.com/', tags: ['MyDrama', 'fandom'] };
-const fandomAnchor = (slug, title) => ({
-  textContent: title,
-  href: `https://fandom.my-drama.com/${slug}/`,
-  getAttribute: (n) => n === 'href' ? `https://fandom.my-drama.com/${slug}/` : null
-});
-const fandomPost = (slug, title) => {
-  const a = fandomAnchor(slug, title);
-  return {
-    matches: () => false,
-    querySelector: (sel) => {
-      if (sel === '.wp-block-post-title a' || sel === '.wp-block-post-title a, a[href]' || sel === 'a[href]') return a;
-      if (sel === '.wp-block-post-featured-image img') return { currentSrc: 'https://fandom.my-drama.com/wp/cover.jpg', src: '' };
-      return null;
-    }
-  };
-};
-// 文章页桩：回主站链接 + h1 + 正文长段落（fandom 简介语义），og:image 兜底
-const fandomArticleDoc = (uuid) => baseDocument({
-  querySelector: (sel) => {
-    if (sel === 'a[href*="my-drama.com/video/"]') return { getAttribute: (n) => n === 'href' ? `https://my-drama.com/video/${uuid}` : null };
-    if (sel === 'h1') return { textContent: 'Wild Silence' };
-    if (sel === 'meta[property="og:image"]') return { getAttribute: (n) => n === 'content' ? 'https://fandom.my-drama.com/og.jpg' : null };
-    if (sel === '.entry-content') return { querySelectorAll: (s) => s === 'p' ? [{ textContent: 'W'.repeat(120) }] : [] };
-    return null;
-  }
-});
+const trendingLocation = { href: 'https://fandom.my-drama.com/?list=trending', hostname: 'fandom.my-drama.com', pathname: '/', search: '?list=trending', origin: 'https://fandom.my-drama.com' };
+const trendingSubscription = { urlPattern: 'https://fandom.my-drama.com/?list=trending', tags: ['MyDrama', 'fandom', 'Trending'] };
+// 影评横卡：链接是相对路径，片名在封面 alt，卡片标题是「<片名> Review — …」
+const fandomPost = (slug, title, uuid = MD_UUID) => el('article', { class: 'hcard' }, [
+  el('div', { class: 'hcard__cover' }, [el('img', { src: `/covers/${uuid}/abcd-400.webp`, alt: `${title} series cover` })]),
+  el('div', { class: 'hcard__body' }, [el('h3', { class: 'card-title' }, [el('a', { href: `/reviews/${slug}/` }, [], `${title} Review — A Fixture`)])])
+]);
+// 直链主站播放页的卡片（旧站 Most Trending 菜单的写法；新站卡片不这样链，适配器仍认）
+const directCard = (href, title) => el('article', { class: 'vcard' }, [
+  el('h3', { class: 'card-title' }, [el('a', { href }, [], title)])
+]);
+const fandomSection = (key, title, cards) => el('section', { class: 'rail-section wrap' }, [
+  el('div', { class: 'section-head' }, [el('h2', { id: `${key}-title` }, [], title)]),
+  el('div', { class: 'rail__track' }, cards)
+]);
+const fandomHome = ({ latest = [], popular = [] } = {}) => documentFrom(el('html', {}, [el('body', {}, [el('main', {}, [
+  fandomSection('popular-series', 'Popular series', popular),
+  fandomSection('latest', 'Latest posts', latest)
+])])]));
+// 影评页：「Watch on My Drama」回主站链接（同一部剧出现两次）+ h1 + 正文长段落，og:image 兜底
+const fandomArticleDoc = (uuid) => documentFrom(el('html', {}, [
+  el('head', {}, [el('meta', { property: 'og:image', content: 'https://fandom.my-drama.com/og.jpg' })]),
+  el('body', {}, [el('main', {}, [
+    el('h1', {}, [], 'Wild Silence Review — A Fixture'),
+    el('a', { href: `https://my-drama.com/video/${uuid}?from_site=fandom` }, [], 'Watch on My Drama'),
+    el('p', {}, [], 'W'.repeat(120)),
+    el('a', { href: `https://my-drama.com/video/${uuid}?from_site=fandom` }, [], 'Watch now')
+  ])])
+]));
 const fandomFetch = async (url) => {
-  if (url === 'https://fandom.my-drama.com/wild-silence/') return { ok: true, url, text: async () => 'FANDOM-ARTICLE-A' };
-  if (url === 'https://fandom.my-drama.com/other-drama/') return { ok: true, url, text: async () => 'FANDOM-ARTICLE-B' };
+  if (url === 'https://fandom.my-drama.com/reviews/wild-silence/') return { ok: true, url, text: async () => 'FANDOM-ARTICLE-A' };
+  if (url === 'https://fandom.my-drama.com/reviews/other-drama/') return { ok: true, url, text: async () => 'FANDOM-ARTICLE-B' };
   return { ok: false, url };
 };
 class FandomDomParser {
@@ -571,7 +577,7 @@ class FandomDomParser {
 const fandomM5 = await runScenario({
   location: fandomLocation,
   subscription: fandomSubscription,
-  document: baseDocument({ querySelectorAll: (sel) => sel === 'li.wp-block-post' ? [fandomPost('wild-silence', 'Wild Silence')] : [] }),
+  document: fandomHome({ latest: [fandomPost('wild-silence', 'Wild Silence')] }),
   fetch: fandomFetch,
   domParser: FandomDomParser,
   proxy: (url) => url === `https://my-drama.com/video/${MD_UUID}` ? { success: true, html: 'MD-DETAIL-A' } : { success: false }
@@ -580,17 +586,18 @@ const fandomA = fandomM5.saved.find(d => d.itemId === `md${MD_UUID}`);
 check('M5 fandom 映射当时经后台代理补采 genres（英文原值随新卡入库）',
   eq(fandomA?.genres, MD_GENRES) && fandomM5.proxyCalls.length === 1,
   JSON.stringify({ genres: fandomA?.genres, proxyCalls: fandomM5.proxyCalls }));
-check('M5b fandom 文章语义不变（h1 标题 / 正文简介 / 主站播放页 url）',
-  fandomA?.title === 'Wild Silence' && fandomA?.url === `https://my-drama.com/video/${MD_UUID}`
-    && (fandomA?.description || '').length > 80,
-  JSON.stringify({ title: fandomA?.title, url: fandomA?.url, descLen: (fandomA?.description || '').length }));
+// v1.8.19 起新卡按主站卡片的口径补：片名、简介、封面都取主站详情（以前是 h1 与文章正文）
+check('M5b fandom 新卡与主站卡同口径（主站播放页 url、主站片名与简介、/convert/ 封面）',
+  fandomA?.url === `https://my-drama.com/video/${MD_UUID}` && fandomA?.title === 'Wild silence'
+    && (fandomA?.descriptionZh || '').startsWith('一个求死的女人') && fandomA?.poster === MD_POSTER,
+  JSON.stringify({ title: fandomA?.title, url: fandomA?.url, zh: (fandomA?.descriptionZh || '').slice(0, 8), poster: fandomA?.poster }));
 
 // ---------- 场景 11（v1.5.5）：存量已有 genres → 零代理请求；映射后命中存量不再当新卡发 saveDrama ----------
 const fandomM6 = await runScenario({
   location: fandomLocation,
   subscription: fandomSubscription,
   dramas: [{ id: 'old-f', itemId: `md${MD_UUID}`, title: 'Wild Silence', tags: ['MyDrama'], source: 'mydrama', status: 'trans', genres: ['Old'] }],
-  document: baseDocument({ querySelectorAll: (sel) => sel === 'li.wp-block-post' ? [fandomPost('wild-silence', 'Wild Silence')] : [] }),
+  document: fandomHome({ latest: [fandomPost('wild-silence', 'Wild Silence')] }),
   fetch: fandomFetch,
   domParser: FandomDomParser
 });
@@ -607,7 +614,7 @@ const fandomM6c = await runScenario({
   location: fandomLocation,
   subscription: fandomSubscription,
   dramas: [{ id: 'old-f', itemId: `md${MD_UUID}`, title: 'Wild Silence', tags: ['MyDrama'], source: 'mydrama', status: 'trans' }],
-  document: baseDocument({ querySelectorAll: (sel) => sel === 'li.wp-block-post' ? [fandomPost('wild-silence', 'Wild Silence')] : [] }),
+  document: fandomHome({ latest: [fandomPost('wild-silence', 'Wild Silence')] }),
   fetch: fandomFetch,
   domParser: FandomDomParser,
   proxy: (url) => url === `https://my-drama.com/video/${MD_UUID}` ? { success: true, html: 'MD-DETAIL-A' } : { success: false }
@@ -621,8 +628,7 @@ check('M6c 映射后命中缺 genres 的存量 → 一次代理 + 一次带 genr
 const fandomM7 = await runScenario({
   location: fandomLocation,
   subscription: fandomSubscription,
-  document: baseDocument({ querySelectorAll: (sel) => sel === 'li.wp-block-post'
-    ? [fandomPost('wild-silence', 'Wild Silence'), fandomPost('other-drama', 'Other Drama')] : [] }),
+  document: fandomHome({ latest: [fandomPost('wild-silence', 'Wild Silence'), fandomPost('other-drama', 'Other Drama', MD_UUID2)] }),
   fetch: fandomFetch,
   domParser: FandomDomParser,
   // A：代理直接失败；B：代理"成功"但回的是风控空壳页（无 JSON-LD）
@@ -635,85 +641,55 @@ check('M7 代理失败/空壳页 → 两条目照常入库、genres 空',
 // ---------- 场景 9b：同一轮里重复出现的新卡（详情没给 genres）不走回填 ----------
 // v1.6.19 起存量快照改为后台给的 itemId → hasGenres，本轮新存的卡也记进去；若按「缺 genres」记，
 // 同轮后到的重复条目会被当成缺 genres 的存量，再发一次详情请求（与改走消息之前「零请求」不一致）。
-// 主站首页板块 v1.8.6 起先按 UUID 去重、重复卡到不了这一步，改用 fandom Most Trending 菜单里
-// 两条直链同一部主站剧的形态（菜单不去重，两条都以 md+UUID 进 scrapePage）。
-const dupMenuAnchor = fandomAnchor('ignored', '⬤ Other Drama');
-dupMenuAnchor.href = `https://my-drama.com/video/${MD_UUID2}`;
-dupMenuAnchor.getAttribute = (n) => n === 'href' ? `https://my-drama.com/video/${MD_UUID2}` : null;
-const dupMenuItem = { matches: () => false, querySelector: (sel) => sel === 'a[href]' ? dupMenuAnchor : null };
+// 主站首页板块先按 UUID 去重、fandom 板块先按链接去重，重复卡都到不了这一步，所以用两张链接不同
+// （参数不同）、却直链同一部主站剧的卡片：两条都以 md+UUID 进 scrapePage。
 const dupMd = await runScenario({
-  location: { href: 'https://fandom.my-drama.com/?list=trending', hostname: 'fandom.my-drama.com', pathname: '/', search: '?list=trending', origin: 'https://fandom.my-drama.com' },
-  subscription: { urlPattern: 'https://fandom.my-drama.com/?list=trending', tags: ['MyDrama', 'fandom', 'Trending'] },
-  document: baseDocument({
-    querySelectorAll: (sel) => sel === '#modal-2-content .wp-block-navigation-submenu' ? [{
-      querySelector: (s) => s === '.wp-block-navigation-item__label' ? { textContent: 'Most Trending' } : null,
-      querySelectorAll: (s) => s === '.wp-block-navigation__submenu-container .wp-block-navigation-link' ? [dupMenuItem, dupMenuItem] : []
-    }] : []
-  }),
+  location: trendingLocation,
+  subscription: trendingSubscription,
+  document: fandomHome({ popular: [
+    directCard(`https://my-drama.com/video/${MD_UUID2}?from=a`, 'Other Drama'),
+    directCard(`https://my-drama.com/video/${MD_UUID2}?from=b`, 'Other Drama')
+  ] }),
   proxy: (url) => url === `https://my-drama.com/video/${MD_UUID2}` ? { success: true, html: 'MD-NO-GENRES' } : { success: false }
 });
 check('M4b 同轮重复出现的新卡（无 genres）只入库一次、详情只请求一次，不再走回填',
   dupMd.saveCalls.length === 1 && dupMd.proxyCalls.length === 1,
   `saveCalls=${dupMd.saveCalls.length} proxyCalls=${dupMd.proxyCalls.length}`);
 
-// ---------- 场景 13（v1.5.5）：fandom 菜单直链主站条目——存量回填跨域改走代理（此前 CORS 静默失败） ----------
+// ---------- 场景 13（v1.5.5）：直链主站的 fandom 卡片——存量回填跨域改走代理（此前 CORS 静默失败） ----------
 let videoDirectFetches = 0;
-const menuAnchor = fandomAnchor('ignored', '⬤ Wild Silence');
-menuAnchor.href = `https://my-drama.com/video/${MD_UUID}`;
-menuAnchor.getAttribute = (n) => n === 'href' ? `https://my-drama.com/video/${MD_UUID}` : null;
-const menuItem = {
-  matches: () => false,
-  querySelector: (sel) => (sel === '.wp-block-post-title a, a[href]' || sel === 'a[href]') ? menuAnchor : null
-};
 const fandomM8 = await runScenario({
-  location: { href: 'https://fandom.my-drama.com/?list=trending', hostname: 'fandom.my-drama.com', pathname: '/', search: '?list=trending', origin: 'https://fandom.my-drama.com' },
-  subscription: { urlPattern: 'https://fandom.my-drama.com/?list=trending', tags: ['MyDrama', 'fandom', 'Trending'] },
+  location: trendingLocation,
+  subscription: trendingSubscription,
   dramas: [{ id: 'old-m8', itemId: `md${MD_UUID}`, title: 'Wild Silence', tags: ['MyDrama'], source: 'mydrama', status: 'trans' }],
-  document: baseDocument({
-    querySelectorAll: (sel) => sel === '#modal-2-content .wp-block-navigation-submenu' ? [{
-      querySelector: (s) => s === '.wp-block-navigation-item__label' ? { textContent: 'Most Trending' } : null,
-      querySelectorAll: (s) => s === '.wp-block-navigation__submenu-container .wp-block-navigation-link' ? [menuItem] : []
-    }] : []
-  }),
+  document: fandomHome({ popular: [directCard(`https://my-drama.com/video/${MD_UUID}`, 'Wild Silence')] }),
   fetch: async (url) => { if (String(url).includes('/video/')) videoDirectFetches++; return { ok: false, url }; },
   domParser: FandomDomParser,
   proxy: (url) => url === `https://my-drama.com/video/${MD_UUID}` ? { success: true, html: 'MD-DETAIL-A' } : { success: false }
 });
-check('M8 fandom 页存量回填跨域改走代理并提交 genres（菜单直链条目修复）',
+check('M8 fandom 页存量回填跨域改走代理并提交 genres（直链主站的卡片）',
   fandomM8.saveCalls.length === 1 && eq(fandomM8.saveCalls[0]?.genres, MD_GENRES) && fandomM8.proxyCalls.length === 1,
   JSON.stringify({ calls: fandomM8.saveCalls.map(d => ({ id: d.itemId, g: d.genres })), proxy: fandomM8.proxyCalls }));
 check('M8b 跨域场景零直连 fetch（同源直连由 M1/M3 守护）', videoDirectFetches === 0, `videoDirectFetches=${videoDirectFetches}`);
 
-// ---------- 场景 14：菜单直链带参数（?from=menu）→ 入库 url 与代理目标都是规范播放页（审查 fandom-menu-url-not-canonical） ----------
+// ---------- 场景 14：直链带参数（?from=menu）→ 入库 url 与代理目标都是规范播放页（审查 fandom-menu-url-not-canonical） ----------
 // 以前 url 原样存 link.href：代理白名单要求无 query、无尾斜杠，请求被拒，条目无简介无 genres 入库、此后也补不上
 const bgSrc = fs.readFileSync(new URL('../src/background/background.js', import.meta.url), 'utf8');
 const mdProxyPattern = (() => {
   const m = bgSrc.match(/pattern: (\/\^https:\\\/\\\/my-drama\\\.com\\\/video\\\/[^\n]*\$\/),/);
   return m ? (0, eval)(m[1]) : null;
 })();
-const menuQueryAnchor = fandomAnchor('ignored', '⬤ Wild Silence');
-menuQueryAnchor.href = `https://my-drama.com/video/${MD_UUID}?from=menu`;
-menuQueryAnchor.getAttribute = (n) => n === 'href' ? `https://my-drama.com/video/${MD_UUID}?from=menu` : null;
-const menuQueryItem = {
-  matches: () => false,
-  querySelector: (sel) => (sel === '.wp-block-post-title a, a[href]' || sel === 'a[href]') ? menuQueryAnchor : null
-};
 const fandomM9 = await runScenario({
-  location: { href: 'https://fandom.my-drama.com/?list=trending', hostname: 'fandom.my-drama.com', pathname: '/', search: '?list=trending', origin: 'https://fandom.my-drama.com' },
-  subscription: { urlPattern: 'https://fandom.my-drama.com/?list=trending', tags: ['MyDrama', 'fandom', 'Trending'] },
-  document: baseDocument({
-    querySelectorAll: sel => sel === '#modal-2-content .wp-block-navigation-submenu' ? [{
-      querySelector: (s) => s === '.wp-block-navigation-item__label' ? { textContent: 'Most Trending' } : null,
-      querySelectorAll: (s) => s === '.wp-block-navigation__submenu-container .wp-block-navigation-link' ? [menuQueryItem] : []
-    }] : []
-  }),
+  location: trendingLocation,
+  subscription: trendingSubscription,
+  document: fandomHome({ popular: [directCard(`https://my-drama.com/video/${MD_UUID}?from=menu`, 'Wild Silence')] }),
   fetch: async (url) => ({ ok: false, url }),
   domParser: FandomDomParser,
   // 代理桩按后台真实白名单放行：不在白名单内的 url 回「不在代理白名单内」
   proxy: (url) => (mdProxyPattern && mdProxyPattern.test(url)) ? { success: true, html: 'MD-DETAIL-A' } : { success: false, error: 'URL 不在代理白名单内' }
 });
 const menuSaved = fandomM9.saved.find(d => d.itemId === `md${MD_UUID}`);
-check('M9 菜单直链带 ?from=menu → 代理目标是规范播放页且命中后台白名单（夹具读的是真实白名单正则）',
+check('M9 直链带 ?from=menu → 代理目标是规范播放页且命中后台白名单（夹具读的是真实白名单正则）',
   !!mdProxyPattern && eq(fandomM9.proxyCalls, [`https://my-drama.com/video/${MD_UUID}`]),
   JSON.stringify({ proxyCalls: fandomM9.proxyCalls, pattern: String(mdProxyPattern) }));
 check('M9b 入库 url 是规范形态、简介与 genres 都补上了',

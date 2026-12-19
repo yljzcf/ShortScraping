@@ -190,7 +190,8 @@
    * capsule_616x353 / library_600x900 / library_hero / hero_capsule 逐个实测全 404，
    * 3 个 app 一致）、RoyalRoad（covers-large 400×600，已比 covers-full 大）、
    * ReelShort（现状已是原图级 ~116KB）、NetShort（651×868，tplv 模板不可去）、
-   * Netflix（storyArt 1200×675）、MyDrama fandom 子域（WordPress 原图）。
+   * Netflix（storyArt 1200×675）。MyDrama fandom 子域的新卡 v1.8.19 起封面取主站 /convert/（同上）；
+   * 只有主站详情取不到时才留 fandom 的 /covers/ 缩略图（浏览器按 srcset 选的档，最大 600 宽）。
    */
   function posterForPayload(poster) {
     const raw = asText(poster);

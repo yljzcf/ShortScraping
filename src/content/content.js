@@ -499,9 +499,10 @@
    *   Next.js 忽略未知参数照常渲染）；板块以语言无关锚点 id 定位（板块标题文字随
    *   浏览器语言变化）。2026-10 改版后各板块卡片写法不一，统一按 /video/ 链接取、按 UUID
    *   去重（waitForMyDramaItems），SSR 已直出全部卡片。
-   * - fandom 子域（fandom.my-drama.com，WordPress SSR）：订阅 URL 带 ?list=trending
-   *   抓导航菜单 Most Trending，否则抓首页文章流；列表项只有标题/链接（文章流多张横版图），
-   *   剧目文章页里有回主站的 /video/<UUID> 链接，详情阶段把去重键映射回 md+UUID 与主站合并。
+   * - fandom 子域（fandom.my-drama.com）：2026-12 起是 Next.js 新站（原 WordPress），首页按板块
+   *   排卡片，订阅 URL 的 ?list= 选板块（无参数 Latest posts，trending 改抓 Popular series，
+   *   见 getFandomListItems）；卡片链到 fandom 自己的剧目页 / 影评页，页里有回主站的
+   *   /video/<UUID> 链接，详情阶段把去重键映射回 md+UUID 与主站合并（v1.8.19）。
    */
   const mydramaAdapter = {
     matches(url) {
@@ -520,17 +521,16 @@
       return sectionId ? await waitForMyDramaItems(sectionId) : [];
     },
     extractId(item) {
+      // 按页面 hostname 分派（同 extractBasic）
+      if (window.location.hostname === 'fandom.my-drama.com') {
+        return fandomItemId(item);
+      }
       // 主站 banner 条目是幻灯片容器（见 myDramaCardOf），里面先找播放页链接
       const link = item.matches('a[href]') ? item
-        : (item.querySelector('.wp-block-post-title a') || item.querySelector('a[href*="/video/"]') || item.querySelector('a[href]'));
-      const href = link ? (link.getAttribute('href') || '') : '';
+        : (item.querySelector('a[href*="/video/"]') || item.querySelector('a[href]'));
       // 主站条目 id 是 UUID，加 md 前缀与 tt/纯数字/rr 的全局去重键约定保持一致
-      const vid = myDramaVideoId(href);
-      if (vid) return `md${vid}`;
-      // fandom 列表项没有 UUID，先用 mdf-+slug 临时键（md+UUID 的 f 后必是连续 hex，
-      // 带连字符的 mdf- 不会与之歧义）；详情页找到主站链接后改写为 md+UUID
-      const slug = href.match(/fandom\.my-drama\.com\/([^/?#]+)\/?/);
-      return slug ? `mdf-${slug[1]}` : null;
+      const vid = myDramaVideoId(link ? link.getAttribute('href') : '');
+      return vid ? `md${vid}` : null;
     },
     extractBasic(item, tags, id, index) {
       // 按页面 hostname 分派，不能用 id 前缀猜：UUID 以 f 开头的主站键（mdf…）会误判
@@ -1766,49 +1766,113 @@
   }
 
   /**
-   * fandom 子域（WordPress SSR，无需等待渲染）按订阅 URL 分流两个数据源：
-   * ?list=trending → 全站导航菜单 Most Trending 子菜单（约束参数，WP 忽略它照常渲染）；
-   * 无参数 → 首页文章流；其它 ?list= 值 → 空数组。按参数值精确比对：以前的正则
-   * /[?&]list=trending/ 连 ?list=trending_now 也会命中，别的值又悄悄退回文章流。
+   * fandom 子域首页板块（v1.8.19，2026-12 改版后的 Next.js 新站；SSR 直出，无需等待渲染）。
+   * 每个板块一个 h2，id 是「<板块键>-title」：reviews「Popular reviews」、guides「Guides」、
+   * hot「Hot series reviews」、popular-series「Popular series」、latest「Latest posts」；
+   * 板块里的卡片是 article（rail 卡 / 横卡 / 轮播幻灯片三种写法）。
+   * ?list= 按板块键选（连字符同样折成下划线：popular_series），也认 h2 标题归一后的写法
+   * （popular_reviews）；板块用 h2 定位而不是 section 的 id，因为 hot / latest 两个 section 没有 id。
+   * - 无参数 → latest：旧站首页文章流的对应物，订阅地址不变；
+   * - trending → popular_series：旧站导航的 Most Trending 菜单新站没有了，订阅地址保留、
+   *   改抓最接近的「Popular series」（2026-12-19 定）；
+   * - 别的值对不上任何板块 → 空数组并告警，不退回默认板块（同 readListParam 的约定）。
+   * 同一板块里按卡片链接去重（轮播将来若像主站那样复制循环副本，只取一份）。
    */
+  const FANDOM_LIST_ALIASES = Object.freeze({ trending: 'popular_series' });
+
   function getFandomListItems() {
-    const list = readListParam('');
-    if (list === null) return [];
-    if (list && list !== 'trending') {
-      console.warn(`[ShortScraping] My Drama fandom 不认识的 ?list= 板块: ${list}，本页跳过`);
+    const wanted = readListParam('latest');
+    if (!wanted) return [];
+    const key = FANDOM_LIST_ALIASES[wanted] || wanted;
+
+    const heading = Array.from(document.querySelectorAll('h2')).find(h2 => {
+      const id = h2.getAttribute('id') || '';
+      return (/-title$/.test(id) && normalizeSectionName(id.replace(/-title$/, '')) === key)
+        || normalizeSectionName(h2.textContent) === key;
+    });
+    let section = heading ? heading.parentElement : null;
+    while (section && String(section.tagName).toLowerCase() !== 'section') section = section.parentElement;
+    if (!section) {
+      console.warn(`[ShortScraping] My Drama fandom 首页板块未找到: ${key}（?list=${wanted}），本页跳过`);
       return [];
     }
-    if (list === 'trending') {
-      // 导航有多个下拉（Most Trending / Reviews …），按菜单名定位、第一个下拉兜底
-      const submenus = Array.from(document.querySelectorAll('#modal-2-content .wp-block-navigation-submenu'));
-      const trendingMenu = submenus.find(li => {
-        const label = li.querySelector('.wp-block-navigation-item__label');
-        return label && /most\s*trending/i.test(label.textContent);
-      }) || submenus[0];
-      if (!trendingMenu) return [];
-      return Array.from(trendingMenu.querySelectorAll(
-        '.wp-block-navigation__submenu-container .wp-block-navigation-link'
-      ));
-    }
-    return Array.from(document.querySelectorAll('li.wp-block-post'));
+
+    const seen = new Set();
+    return Array.from(section.querySelectorAll('article')).filter(card => {
+      const link = fandomCardLink(card);
+      const href = link ? link.getAttribute('href') : '';
+      if (!href || seen.has(href)) return false;
+      seen.add(href);
+      return true;
+    });
+  }
+
+  /** fandom 卡片的文章链接：rail 卡与横卡在标题里，轮播幻灯片在「Read review」按钮上。 */
+  function fandomCardLink(card) {
+    return card.querySelector('.card-title a') || card.querySelector('a[href]');
   }
 
   /**
-   * 从 fandom 列表项提取基础信息。菜单项只有「⬤ 标题」+链接；
-   * 文章流项多一张横版特色图。简介与主站 UUID 由详情页补。
-   * Most Trending 菜单里直链主站的条目（去重键已是 md+UUID）url 写规范播放页：原样存 href 时
-   * 带参数（?from=menu）或尾斜杠的链接过不了后台代理白名单，条目就没有简介和 genres 入库、
-   * 此后也没有补的路径（审查 fandom-menu-url-not-canonical）。文章链接照旧存 href，由详情页映射。
+   * fandom 卡片的去重键。卡片链到 fandom 自己的剧目页（/mrs-blaire/）或影评页
+   * （/reviews/<slug>/），看不出主站 UUID，先用 mdf-+路径末段的临时键（md+UUID 的 f 后必是
+   * 连续 hex，带连字符的 mdf- 不会与之歧义）；详情页找到主站链接后改写为 md+UUID。
+   * 新站的链接是相对路径，按当前页解析后取末段（以前只认带域名的绝对链接）。
+   * 链接若直接指向主站播放页（旧站 Most Trending 菜单的写法），直接用 md+UUID。
+   */
+  function fandomItemId(card) {
+    const link = fandomCardLink(card);
+    const href = link ? (link.getAttribute('href') || '') : '';
+    const vid = myDramaVideoId(href);
+    if (vid) return `md${vid}`;
+    let path = '';
+    try {
+      path = new URL(href, window.location.href).pathname;
+    } catch (e) {
+      return null;
+    }
+    const slug = path.split('/').filter(Boolean).pop() || '';
+    return /^[a-z0-9-]+$/i.test(slug) ? `mdf-${slug.toLowerCase()}` : null;
+  }
+
+  /**
+   * 从 fandom 卡片提取基础信息。片名取封面 img 的 alt（「<片名> series cover」）：影评卡的
+   * 标题是「<片名> Review — …」，alt 才是干净的片名；取不到再用卡片标题。封面是 fandom 自己的
+   * /covers/<主站 UUID>/ 缩略图（文章页链到多部剧时靠它挑本剧，见 fetchFandomDetail），详情阶段
+   * 换成主站的 /convert/ 封面。简介、genres 与主站 UUID 都由详情页补。
+   * 链接直指主站播放页的条目（去重键已是 md+UUID）url 写规范播放页：原样存 href 时带参数
+   * （?from=menu）或尾斜杠的链接过不了后台代理白名单（审查 fandom-menu-url-not-canonical）。
    */
   function extractFandomFromListItem(item, index, tags, mdfId) {
-    const link = item.querySelector('.wp-block-post-title a') || item.querySelector('a[href]');
-    const title = link ? link.textContent.replace(/^[⬤●]\s*/, '').trim() : '';
-    const url = myDramaVideoUrl(mdfId) || (link ? link.href : '');
+    const link = fandomCardLink(item);
+    const href = link ? (link.getAttribute('href') || '') : '';
+    let url = myDramaVideoUrl(mdfId);
+    if (!url && href) {
+      try {
+        url = new URL(href, window.location.href).href;
+      } catch (e) {
+        url = '';
+      }
+    }
 
-    const img = item.querySelector('.wp-block-post-featured-image img');
-    const poster = img ? (img.currentSrc || img.src || '') : '';
+    // 轮播幻灯片另有一张 alt 为空的背景图，要跳过它
+    const img = Array.from(item.querySelectorAll('img')).find(i => (i.getAttribute('alt') || '').trim());
+    const altTitle = img ? img.getAttribute('alt').trim().replace(/\s+series cover$/i, '').trim() : '';
+    const heading = item.querySelector('.card-title') || item.querySelector('h3');
+    const title = altTitle || (heading ? heading.textContent.trim() : '') || (link ? link.textContent.trim() : '');
 
-    // fandom 文章无类型数据，genres 留空；映射回主站后条目再现于主站榜单时经回填补采
+    let poster = '';
+    if (img) {
+      poster = img.currentSrc || img.src || '';
+      if (!poster && img.getAttribute('src')) {
+        try {
+          poster = new URL(img.getAttribute('src'), window.location.href).href;
+        } catch (e) {
+          poster = '';
+        }
+      }
+    }
+
+    // genres 由详情阶段从主站播放页 JSON-LD 补
     return createDramaCard('mydrama', mdfId, index, tags, { title: title || mdfId, poster, url });
   }
 
@@ -1825,12 +1889,19 @@
   }
 
   /**
-   * fandom 剧目文章页（WP SSR）补数据：
-   * - 页内回主站的 /video/<UUID> 链接 → 去重键改写为 md+UUID、url 换成主站播放页，
-   *   与主站「最流行」条目全局去重（saveSingleDrama 按 itemId 兜底）；找不到则仍为
-   *   mdf-+slug 临时键，由 scrapePage 的未映射闸门跳过入库（下轮抓取重试）
-   * - h1 为权威标题；og:image 兜底封面（菜单项无图）；正文前几个长段落作简介
-   *   （og:description 是 SEO 模板文案，不用）。任何失败都保留列表页数据。
+   * fandom 剧目页 / 影评页补数据（v1.8.19 起按新站重写）：
+   * - 映射：页内指向主站播放页的链接（「Watch on My Drama」，带 ?from_site=fandom）按 UUID 去重：
+   *   只有一部就是它；有多部时取与卡片封面路径 /covers/<UUID>/ 一致的那部（新站封面目录就是
+   *   主站 UUID）。对上了才把去重键改写为 md+UUID、url 换成主站规范播放页，与主站条目全局去重；
+   *   零部（攻略文章）或多部且都对不上封面（盘点文章）都不映射，仍为 mdf- 临时键，由 scrapePage
+   *   的未映射闸门跳过入库。以前取页内第一个链接：2026-12-19 实测 Taboo Match 剧目页顶部的
+   *   Play 按钮链的是另一部草稿剧（What Was I Made For (DRAFT)），本剧的 5 个按钮在后面。
+   * - 映射后库里已有、且带 genres → 直接返回，scrapePage 映射后命中存量跳过，零代理请求。
+   * - 新卡或缺 genres 的存量 → 按主站卡片的口径补（fetchMyDramaDetail，经后台代理）：官方英文名、
+   *   主站简介、genres、/convert/ 封面，同一部剧无论哪个订阅先抓到，卡片都一样。
+   *   以前简介取 fandom 文章正文前几段、标题取 h1——新站影评页的 h1 是「<片名> Review — …」。
+   *   主站详情没拿到简介时，才退回文章正文前几段。
+   * 任何失败都保留列表页数据。
    */
   async function fetchFandomDetail(drama) {
     if (!drama.url) return drama;
@@ -1839,37 +1910,37 @@
       const doc = await fetchServerDocument(drama.url);
       if (!doc) return drama;
 
-      const mainLink = doc.querySelector('a[href*="my-drama.com/video/"]');
-      const vid = mainLink ? (mainLink.getAttribute('href') || '').match(/\/video\/([0-9a-f-]{36})/) : null;
-      if (vid) {
-        drama.itemId = `md${vid[1]}`;
-        drama.url = `https://my-drama.com/video/${vid[1]}`;
-        // 播放页 JSON-LD 就带 genres（v1.5.5）：映射当时顺路补采——fandom 子域
-        // 直连主站被页面 CORS 拦，经后台代理取 HTML 本地解析；存量已有 genres
-        // 的零请求，失败保留空数组下轮自愈（语义同其它详情失败路径）
-        if (existingDramaSnapshot.get(drama.itemId) !== true) {
-          const detailHtml = await fetchDetailHtmlViaBackground(drama.url);
-          const detailDoc = detailHtml ? parseHtmlDocument(detailHtml) : null;
-          if (detailDoc) {
-            const genres = extractJsonLdGenres(detailDoc);
-            if (genres.length) drama.genres = genres;
-          }
-        }
+      const uuids = new Set();
+      for (const a of doc.querySelectorAll('a[href*="my-drama.com/video/"]')) {
+        const vid = myDramaVideoId(a.getAttribute('href'));
+        if (vid) uuids.add(vid);
+      }
+      const coverUuid = (String(drama.poster || '').match(/\/covers\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\//) || [])[1];
+      const vid = uuids.size === 1 ? [...uuids][0] : (coverUuid && uuids.has(coverUuid) ? coverUuid : null);
+      if (!vid) {
+        console.log(`[ShortScraping] fandom 详情: ${drama.title} | 主站映射: 无（页内主站播放页 ${uuids.size} 部，没有与封面对上的）`);
+        return drama;
       }
 
-      const h1 = doc.querySelector('h1');
-      const h1Text = h1 ? h1.textContent.trim() : '';
-      if (h1Text) drama.title = h1Text;
+      drama.itemId = `md${vid}`;
+      drama.url = myDramaVideoUrl(drama.itemId);
+      if (existingDramaSnapshot.get(drama.itemId) === true) {
+        console.log(`[ShortScraping] fandom 详情: ${drama.title} | 主站映射: ${drama.itemId}（库里已有）`);
+        return drama;
+      }
 
+      await fetchMyDramaDetail(drama);
+
+      if (!drama.description && !drama.descriptionZh) {
+        const paras = articleLeadParagraphs(doc);
+        if (paras.length) drama.description = paras.join('\n');
+      }
       if (!drama.poster) {
         const ogImage = doc.querySelector('meta[property="og:image"]');
         drama.poster = ogImage ? (ogImage.getAttribute('content') || '').trim() : '';
       }
 
-      const paras = articleLeadParagraphs(doc);
-      if (paras.length) drama.description = paras.join('\n');
-
-      console.log(`[ShortScraping] fandom 详情: ${drama.title} | 主站映射: ${vid ? drama.itemId : '无'} | 简介: ${drama.description ? '有' : '无'}`);
+      console.log(`[ShortScraping] fandom 详情: ${drama.title} | 主站映射: ${drama.itemId} | 简介: ${(drama.description || drama.descriptionZh) ? '有' : '无'}`);
     } catch (e) {
       console.warn(`[ShortScraping] fandom 详情获取失败: ${drama.title}`, e.message);
     }
