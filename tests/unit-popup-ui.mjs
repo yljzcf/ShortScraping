@@ -24,6 +24,9 @@ import './bootstrap.cjs';
 //         没给（或不是 http(s)）只提示并复制片名
 //   Y 组：头部「中 / EN」显示语言（v1.8.12）——默认中文、点击切换并立即重画、写 popupLang、
 //         重开弹窗沿用、订阅变化重读数据不回读旧值；按钮排在放大镜与全部翻译之间，genre-taxonomy 先于渲染与搜索加载
+//   R 组：搜索结果的滚动位置跨弹窗开关保留（v1.8.22）——滚动停下 / 弹窗关闭时随词写进 popupSearch（像素值 + 顶部那张卡），
+//         重开弹窗首帧按卡对齐（封面没加载、卡片偏矮时也对得上），封面陆续加载时钉住、用户一动手就放开；
+//         卡已不在结果里按像素兜底；换词从头看、关闭搜索连位置一起清，站点时间线照旧不落盘
 // 用法：node tests/unit-popup-ui.mjs
 import fs from 'node:fs';
 import path from 'node:path';
@@ -53,6 +56,7 @@ class FakeEl {
     this.disabled = false;
     this.dataset = {};
     this.scrollTop = 0;
+    this.listenerOpts = {};
     this.classList = {
       add: (...names) => names.forEach(n => this.classes.add(n)),
       remove: (...names) => names.forEach(n => this.classes.delete(n)),
@@ -64,7 +68,10 @@ class FakeEl {
       contains: name => this.classes.has(name)
     };
   }
-  addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+  addEventListener(type, fn, opts) {
+    (this.listeners[type] ||= []).push(fn);
+    (this.listenerOpts[type] ||= []).push(opts);
+  }
   click() { for (const fn of this.listeners.click || []) fn({ target: this, stopPropagation() {} }); }
   contains(node) { return node === this; }
   focus() {}
@@ -75,13 +82,16 @@ const IMDB = 'https://www.imdb.com/chart/tvmeter/';
 const DRAMABOXDB = 'https://www.dramaboxdb.com/ranking';
 const REELSHORT = 'https://www.reelshort.com/';
 
-async function popupFixture({ stored = {}, reply = null } = {}) {
+// beforeInit(h)：init（首帧渲染）之前调用，h 带 doc 与 lastRender，R 组用它在首帧前装上假布局
+async function popupFixture({ stored = {}, reply = null, beforeInit = null } = {}) {
   const byId = {};
   const misc = {};
+  const docListeners = {};
   const doc = {
+    visibilityState: 'visible',
     getElementById: id => byId[id] || (byId[id] = new FakeEl(id)),
     querySelector: sel => misc[sel] || (misc[sel] = new FakeEl(sel)),
-    addEventListener() {},
+    addEventListener(type, fn) { (docListeners[type] ||= []).push(fn); },
     createElement: () => new FakeEl('')
   };
 
@@ -120,6 +130,7 @@ async function popupFixture({ stored = {}, reply = null } = {}) {
   };
 
   const tabRenders = [];
+  const frames = [];
   let timelineRenders = 0;
   let lastRender = null;
   const timers = new Map();
@@ -148,7 +159,8 @@ async function popupFixture({ stored = {}, reply = null } = {}) {
     AbortController,
     fetch: async () => { throw new TypeError('Failed to fetch'); },
     setTimeout(fn, ms = 0) { const id = ++seq; timers.set(id, { fn, ms }); return id; },
-    clearTimeout(id) { timers.delete(id); }
+    clearTimeout(id) { timers.delete(id); },
+    requestAnimationFrame(fn) { frames.push(fn); return frames.length; }
   });
 
   // popup.html 先载 shared/icons.js（按钮瞬态图标在 popup.js 求值时就取，v1.8.0），夹具照同一顺序
@@ -167,11 +179,16 @@ async function popupFixture({ stored = {}, reply = null } = {}) {
   /** 触发全部到期计时器（去抖渲染等），不推进真实时间。 */
   const flushTimers = () => { const due = [...timers.values()]; timers.clear(); due.forEach(t => t.fn()); return due.length; };
 
+  if (beforeInit) beforeInit({ doc, lastRender: () => lastRender });
   fx.init();
   await settle();
 
   return {
-    fx, byId, store, messages, pendingScrapes, tabsCreated, events, storageGets, tabRenders, toasts, settle, flushTimers,
+    fx, byId, doc, store, messages, pendingScrapes, tabsCreated, events, storageGets, tabRenders, toasts, settle, flushTimers,
+    fireDoc: type => (docListeners[type] || []).forEach(fn => fn({ type })),
+    /** 跑掉已排队的 requestAnimationFrame 回调，返回跑了几个。 */
+    runFrames: () => frames.splice(0).map(fn => fn()).length,
+    pendingFrames: () => frames.length,
     timelineRenders: () => timelineRenders,
     lastRender: () => lastRender,
     fireChange: changes => onChanged(changes, 'local'),
@@ -574,6 +591,160 @@ const ids = h => h.lastRender().dramas.map(d => d.id).join(',');
       && at('id="searchBar"') > at('id="categoryTabs"') && at('id="searchBar"') < at('class="header-actions"'), '');
   check('S13 popup.html 先载 drama-search.js 再载 popup.js',
     at('src="../shared/drama-search.js"') > 0 && at('src="../shared/drama-search.js"') < at('src="popup.js"'), '');
+}
+
+// ============ R 组：搜索结果的滚动位置跨弹窗开关保留（v1.8.22） ============
+// 假布局：内容区可视区顶边在 y=100、高 400；顶上是 40px 的结果条，卡片按 lastRender 的顺序竖排，高度取
+// heights[id]（缺省 150，即封面加载完的高度），卡间距 12。scrollTop 照浏览器按内容总高夹取。
+// 改 heights 模拟封面加载完把卡片撑高（timeline-render 在封面 load 回调里按海报高重排）
+const VIEW_TOP = 100;
+const VIEW_H = 400;
+const BAR_H = 40;
+const GAP = 12;
+function installLayout(h, heights = {}) {
+  // 与 popup.js cacheElements 取的是同一个假节点（夹具按选择器缓存），init 之前也能装
+  const content = h.doc.querySelector('.content');
+  const timeline = h.doc.querySelector('.timeline-container');
+  const cards = () => {
+    let y = BAR_H;
+    return (h.lastRender()?.dramas || []).map(d => {
+      const card = { id: d.id, top: y, height: heights[d.id] ?? 150 };
+      y = card.top + card.height + GAP;
+      return card;
+    });
+  };
+  const maxTop = () => {
+    const last = cards().at(-1);
+    return Math.max(0, (last ? last.top + last.height + GAP : 0) - VIEW_H);
+  };
+  let top = 0;
+  Object.defineProperty(content, 'scrollTop', {
+    configurable: true,
+    get: () => top,
+    set: v => { top = Math.min(Math.max(0, Number(v) || 0), maxTop()); }
+  });
+  content.getBoundingClientRect = () => ({ top: VIEW_TOP, bottom: VIEW_TOP + VIEW_H });
+  timeline.querySelectorAll = sel => (sel !== '.drama-card' ? [] : cards().map(c => ({
+    dataset: { id: c.id },
+    getBoundingClientRect: () => ({ top: VIEW_TOP + c.top - top, bottom: VIEW_TOP + c.top + c.height - top })
+  })));
+  // 可视区顶边压着哪张卡、卡顶在顶边之上多少像素，如 h5+50
+  return { atTop: () => { const c = cards().find(card => card.top + card.height > top); return c ? `${c.id}+${top - c.top}` : 'none'; } };
+}
+const fire = (el, type) => (el.listeners[type] || []).forEach(fn => fn({ type, target: el }));
+/** 用户滚动：先有滚轮（用户动手），再改位置并派发 scroll。 */
+const userScroll = (h, to) => {
+  const content = h.fx.elements.content;
+  fire(content, 'wheel');
+  content.scrollTop = to;
+  fire(content, 'scroll');
+};
+const SCROLL_IDS = Array.from({ length: 10 }, (_, i) => `h${i}`);
+const scrollStore = (extra = {}) => baseStore({
+  dramas: SCROLL_IDS.map((id, i) => ({ id, source: 'imdb', sourceListUrl: IMDB, title: `Hit ${i}`, status: 'trans', scrapedAt: T0 })),
+  ...extra
+});
+const submitQuery = async (h, query) => {
+  h.byId.btnSearch.click();
+  h.byId.searchInput.value = query;
+  h.byId.btnSearchSubmit.click();
+  await h.settle();
+};
+// 卡高 150、间距 12、结果条 40：第 i 张卡顶在 40 + 162i
+{
+  const h = await popupFixture({ stored: scrollStore() });
+  const layout = installLayout(h);
+  await submitQuery(h, 'hit');
+  check('R0 前提：10 部全命中，popupSearch 只有词', ids(h) === SCROLL_IDS.join(',')
+    && JSON.stringify(h.store.popupSearch) === '{"query":"hit"}', `${ids(h)} ${JSON.stringify(h.store.popupSearch)}`);
+
+  userScroll(h, 500);
+  const whileScrolling = JSON.stringify(h.store.popupSearch);
+  h.flushTimers();
+  await h.settle();
+  check('R1 结果态滚动停下（去抖到点）后把位置随词写进 popupSearch：像素值 + 顶部那张卡与卡顶在顶边之上的像素',
+    whileScrolling === '{"query":"hit"}'
+      && JSON.stringify(h.store.popupSearch) === '{"query":"hit","scrollTop":500,"anchorId":"h2","anchorOffset":136}'
+      && layout.atTop() === 'h2+136', `${whileScrolling} → ${JSON.stringify(h.store.popupSearch)}`);
+
+  userScroll(h, 0);
+  h.flushTimers();
+  await h.settle();
+  check('R2 滚回顶部：只留词，不记位置', JSON.stringify(h.store.popupSearch) === '{"query":"hit"}', JSON.stringify(h.store.popupSearch));
+
+  userScroll(h, 700);
+  h.doc.visibilityState = 'hidden';
+  h.fireDoc('visibilitychange');
+  await h.settle();
+  check('R3 弹窗关闭（visibilitychange → hidden）：去抖还没到点也立刻写下',
+    JSON.stringify(h.store.popupSearch) === '{"query":"hit","scrollTop":700,"anchorId":"h4","anchorOffset":12}', JSON.stringify(h.store.popupSearch));
+
+  h.doc.visibilityState = 'visible';
+  h.byId.btnSearchClose.click();
+  await h.settle();
+  userScroll(h, 300);
+  h.flushTimers();
+  h.doc.visibilityState = 'hidden';
+  h.fireDoc('visibilitychange');
+  await h.settle();
+  check('R4 关闭搜索：位置随词一起清掉；站点时间线的滚动不写 popupSearch（平时的时间线照旧只记本次打开期间）',
+    !('popupSearch' in h.store) && h.lastRender().opts.source === 'imdb', JSON.stringify(h.store.popupSearch));
+}
+{
+  const h = await popupFixture({ stored: scrollStore({ popupSearch: { query: 'hit', scrollTop: 500, anchorId: 'h2', anchorOffset: 136 } }) });
+  installLayout(h);
+  userScroll(h, 600);   // 去抖还没到点就换词
+  await submitQuery(h, 'hit 1');
+  h.flushTimers();
+  await h.settle();
+  check('R5 换了词：从头看，popupSearch 只有新词（旧词挂着的写入不把位置写到新词头上）',
+    ids(h) === 'h1' && h.fx.elements.content.scrollTop === 0
+      && JSON.stringify(h.store.popupSearch) === '{"query":"hit 1"}', `${ids(h)} ${JSON.stringify(h.store.popupSearch)}`);
+}
+{
+  // 重开弹窗时封面都还没加载：卡片只有文字高 110（加载完是 150）。上次停在 h5、卡顶在顶边之上 50（像素 900）
+  const heights = Object.fromEntries(SCROLL_IDS.map(id => [id, 110]));
+  let layout = null;
+  const h = await popupFixture({
+    stored: scrollStore({ popupSearch: { query: 'hit', scrollTop: 900, anchorId: 'h5', anchorOffset: 50 } }),
+    beforeInit: hh => { layout = installLayout(hh, heights); }
+  });
+  const content = h.fx.elements.content;
+  const timeline = h.fx.elements.containers.timeline;
+  check('R6 关了弹窗再打开：首帧直接是搜索结果，并按上次顶部那张卡对齐（封面没加载、卡片偏矮时只按像素 900 会落到 h6 上）',
+    h.timelineRenders() === 1 && h.lastRender().opts.source === 'search' && layout.atTop() === 'h5+50', layout.atTop());
+
+  ['h0', 'h1', 'h2', 'h3'].forEach(id => { heights[id] = 150; });
+  fire(timeline, 'load');
+  fire(timeline, 'load');
+  const queued = h.pendingFrames();
+  const before = layout.atTop();
+  h.runFrames();
+  check('R7 上面的封面陆续加载、卡片变高：在容器上捕获 load，同一帧只排一次，下一帧重新对齐回 h5',
+    timeline.listenerOpts.load?.[0] === true && queued === 1 && before !== 'h5+50' && layout.atTop() === 'h5+50',
+    `capture=${timeline.listenerOpts.load?.[0]} queued=${queued} ${before} → ${layout.atTop()}`);
+
+  fire(content, 'scroll');
+  h.flushTimers();
+  await h.settle();
+  check('R8 钉住期间写下的仍是钉住的那张卡（卡片还没撑到最终高度，现量的顶部那张卡不准）',
+    JSON.stringify(h.store.popupSearch) === `{"query":"hit","scrollTop":${content.scrollTop},"anchorId":"h5","anchorOffset":50}`,
+    JSON.stringify(h.store.popupSearch));
+
+  userScroll(h, 300);
+  ['h4', 'h1'].forEach(id => { heights[id] = 200; });
+  fire(timeline, 'load');
+  check('R9 用户一动手（滚轮）就放开：之后封面加载不再把位置拉回 h5', h.pendingFrames() === 0 && h.runFrames() === 0
+    && content.scrollTop === 300, `frames=${h.pendingFrames()} top=${content.scrollTop}`);
+}
+{
+  let layout = null;
+  const h = await popupFixture({
+    stored: scrollStore({ popupSearch: { query: 'hit', scrollTop: 500, anchorId: 'gone', anchorOffset: 10 } }),
+    beforeInit: hh => { layout = installLayout(hh); }
+  });
+  check('R10 上次顶部那张卡已不在结果里：按像素值恢复', h.fx.elements.content.scrollTop === 500 && layout.atTop() === 'h2+136',
+    `${h.fx.elements.content.scrollTop} ${layout.atTop()}`);
 }
 
 // ============ P 组：卡片纸飞机按 webhook 配置显示（v1.8.4） ============

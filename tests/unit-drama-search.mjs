@@ -188,10 +188,11 @@ check('H17 不在搜索态：永远单语（共享页、平时的弹窗）',
 }
 
 {
+  // Werewolf 归「狼人」+「奇幻」（v1.8.22 起加归奇幻），奇幻在类型维度、排在题材设定的狼人前面
   const ward = drama('h', { title: 'Night Shift', titleZh: '夜班', genres: ['Werewolf', 'Hospital'] });
   const zhChips = chipsOf(card(ward, ['hospital']));
   check('H19 中文模式命中体系不收的英文标签（Hospital，平时中文模式不显示）：补成英文标签并标亮，排在最前',
-    JSON.stringify(zhChips) === JSON.stringify(['<mark class="search-hit">Hospital</mark>', '狼人']), JSON.stringify(zhChips));
+    JSON.stringify(zhChips) === JSON.stringify(['<mark class="search-hit">Hospital</mark>', '奇幻', '狼人']), JSON.stringify(zhChips));
   const actor = drama('r', { title: 'Cold Heir', genres: ['Revenge', 'Aaron Russell'] });
   const enChips = chipsOf(card(actor, ['russell'], 'en'));
   check('H19b 英文模式命中演员名（平时滤掉）：补成标签显示；不搜时照旧不显示演员名',
@@ -200,8 +201,8 @@ check('H17 不在搜索态：永远单语（共享页、平时的弹窗）',
   const many = drama('m', { title: 'X', genres: ['Werewolf', 'Revenge', 'Billionaire'] });
   const ordered = chipsOf(card(many, ['总裁']));
   check('H20 搜索时命中的标签排最前（右槽只显示一行，排后面会被裁掉）；不搜时按体系顺序',
-    ordered[0] === '<mark class="search-hit">霸总</mark>' && ordered.slice(1).join() === '狼人,复仇'
-      && chipsOf(createDramaCard(many, { readOnly: true }).innerHTML).join() === '狼人,复仇,霸总', JSON.stringify(ordered));
+    ordered[0] === '<mark class="search-hit">霸总</mark>' && ordered.slice(1).join() === '奇幻,狼人,复仇'
+      && chipsOf(createDramaCard(many, { readOnly: true }).innerHTML).join() === '奇幻,狼人,复仇,霸总', JSON.stringify(ordered));
 }
 check('H21 短英文词整词标亮：搜 bl 只标独立的 BL，不标 Billionaire 里的那一截',
   highlightHtml('Billionaire BL romance', ['bl']) === 'Billionaire <mark class="search-hit">BL</mark> romance',

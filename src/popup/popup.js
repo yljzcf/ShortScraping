@@ -1400,7 +1400,8 @@
   }
 
   // —— 每个站点各自的滚动位置（弹窗本次打开期间有效）。滚动容器是 main.content；
-  // 时间线每次重渲染都整树重建，不记的话后台抓取一来就把正在看的位置弹回顶部 ——
+  // 时间线每次重渲染都整树重建，不记的话后台抓取一来就把正在看的位置弹回顶部。
+  // 搜索结果的位置另外随搜索词写进 popupSearch，关了弹窗再打开也回得去（v1.8.22，见搜索段）——
   const scrollBySource = new Map();
   // 当前 DOM 里渲染的是哪个站点（搜索结果态记作 SEARCH_SCROLL_KEY）。切站时 state.activeSource 先于渲染改掉，
   // 存位置必须认这个「已渲染」的站点，否则会把上一站的位置记到新站头上
@@ -1423,6 +1424,12 @@
     const key = currentViewKey();
     elements.content.scrollTop = key ? (scrollBySource.get(key) || 0) : 0;
     renderedSource = key;
+    // 重开弹窗的首帧：按上次顶部那张卡对齐（只用一次）；钉住期间的重渲染同样重新对齐
+    if (pendingSearchAnchor) {
+      if (key === SEARCH_SCROLL_KEY) searchAnchorPin = pendingSearchAnchor;
+      pendingSearchAnchor = null;
+    }
+    if (key === SEARCH_SCROLL_KEY) alignToSearchAnchor();
   }
 
   // —— onChanged 渲染去抖：trailing 250ms 合并变更风暴；首个挂起变更起算 1s
@@ -1518,12 +1525,36 @@
   const SEARCH_STORAGE_KEY = 'popupSearch';
   let searchRestored = false;
 
+  // —— 搜索结果的位置跨弹窗开关保留（v1.8.22）：scrollBySource 只活到弹窗关闭，结果态另把位置随搜索词
+  // 写进 popupSearch（{ query, scrollTop, anchorId, anchorOffset }），下次打开首帧恢复。弹窗开着时
+  // 照旧以 scrollBySource 为准，popupSearch 里的只是它的落盘副本。在顶部不记位置，只留 query ——
+  const SEARCH_SCROLL_SAVE_MS = 150;
+  let searchScrollSaveTimer = null;
+  // 上次写进 popupSearch 的位置（JSON 串），同值不重写；null＝不知道（本次打开还没写过）
+  let savedSearchScroll = null;
+  // 重开弹窗要对齐的卡 { id, offset }：restoreSearch 读出，首帧 restoreScroll 转成 searchAnchorPin
+  let pendingSearchAnchor = null;
+  // 钉住的卡：封面陆续加载、上面的卡变高时重新对齐到它，用户一动手（滚轮、触摸、按下、按键）就放开
+  let searchAnchorPin = null;
+  let searchAnchorFrame = null;
+
   function isSearchActive() {
     return Boolean(state.search.query);
   }
 
   function bindSearchEvents() {
     const { input, submit, cancel, close } = elements.search;
+    elements.content.addEventListener('scroll', onContentScroll, { passive: true });
+    ['wheel', 'touchstart', 'pointerdown'].forEach(type =>
+      elements.content.addEventListener(type, releaseSearchAnchor, { passive: true }));
+    document.addEventListener('keydown', releaseSearchAnchor);
+    // 封面 load 不冒泡，在容器上捕获。捕获先于封面自己的 load 回调（timeline-render 在那里按海报高重排卡片），
+    // 所以等到下一帧、这一批回调都跑完再对齐
+    elements.containers.timeline.addEventListener('load', scheduleSearchAnchorAlign, true);
+    // 弹窗关闭时把滚动停下还没到点写的位置立刻写下
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') saveSearchScroll();
+    });
     elements.buttons.search.addEventListener('click', openSearchEditor);
     submit.addEventListener('click', submitSearch);
     cancel.addEventListener('click', cancelSearch);
@@ -1617,21 +1648,100 @@
   function forgetSearchScroll() {
     scrollBySource.delete(SEARCH_SCROLL_KEY);
     if (renderedSource === SEARCH_SCROLL_KEY) renderedSource = null;
+    // 落盘副本跟着作废：紧接着 persistSearch 写的是不带位置的 { query } 或删键
+    clearTimeout(searchScrollSaveTimer);
+    searchScrollSaveTimer = null;
+    savedSearchScroll = 'null';
+    pendingSearchAnchor = null;
+    searchAnchorPin = null;
   }
 
-  /** 弹窗打开时恢复上次没关的搜索（只在首帧做一次）。 */
+  /** 弹窗打开时恢复上次没关的搜索（只在首帧做一次），连同上次看到的位置。 */
   function restoreSearch(saved) {
     const query = saved && typeof saved.query === 'string' ? saved.query.trim() : '';
     if (!query) return;
     state.search.query = query;
     elements.search.input.value = query;
     syncSearchHeader();
+
+    const scrollTop = Number(saved.scrollTop);
+    if (!(scrollTop > 0)) return;
+    // 像素值是兜底（上次顶部那张卡已不在结果里时用）；能找到那张卡就按卡对齐
+    scrollBySource.set(SEARCH_SCROLL_KEY, scrollTop);
+    const offset = Number(saved.anchorOffset);
+    if (typeof saved.anchorId === 'string' && saved.anchorId && Number.isFinite(offset)) {
+      pendingSearchAnchor = { id: saved.anchorId, offset };
+    }
   }
 
-  /** 搜索词跨弹窗开关保留；写失败只影响下次打开，不打断当前浏览。 */
-  async function persistSearch(query) {
+  function onContentScroll() {
+    if (renderedSource !== SEARCH_SCROLL_KEY) return;
+    clearTimeout(searchScrollSaveTimer);
+    searchScrollSaveTimer = setTimeout(saveSearchScroll, SEARCH_SCROLL_SAVE_MS);
+  }
+
+  /** 结果态的当前位置写进 popupSearch（滚动停下 150ms 后、弹窗关闭时），同值不重写。 */
+  function saveSearchScroll() {
+    clearTimeout(searchScrollSaveTimer);
+    searchScrollSaveTimer = null;
+    if (!isSearchActive() || renderedSource !== SEARCH_SCROLL_KEY || !elements.content) return;
+    const position = searchScrollPosition();
+    const json = JSON.stringify(position);
+    if (json === savedSearchScroll) return;
+    savedSearchScroll = json;
+    persistSearch(state.search.query, position);
+  }
+
+  function searchCards() {
+    return Array.from(elements.containers.timeline.querySelectorAll('.drama-card'));
+  }
+
+  /**
+   * 当前位置：在顶部记 null；否则记像素值和顶部那张卡（卡片 id，卡片顶边在可视区顶边之上多少像素）。
+   * 只记像素不够：重开弹窗的首帧封面多半还没加载，卡片比加载完矮（timeline-render 在封面 load 后
+   * 才把上半区钉成海报高），同一个像素值会落到更靠后的卡上。钉住期间记的就是钉住的那张卡：
+   * 这时卡片还没撑到最终高度，现量出来的「顶部那张卡」不准
+   */
+  function searchScrollPosition() {
+    const content = elements.content;
+    const scrollTop = Math.round(content.scrollTop);
+    if (scrollTop <= 0) return null;
+    if (searchAnchorPin) return { scrollTop, anchorId: searchAnchorPin.id, anchorOffset: searchAnchorPin.offset };
+    const viewTop = content.getBoundingClientRect().top;
+    const card = searchCards().find(el => el.getBoundingClientRect().bottom > viewTop);
+    if (!card) return { scrollTop };
+    return { scrollTop, anchorId: card.dataset.id, anchorOffset: Math.round(viewTop - card.getBoundingClientRect().top) };
+  }
+
+  /** 把钉住的卡对齐回上次的位置；那张卡已不在结果里就放开，保留按像素恢复的位置。 */
+  function alignToSearchAnchor() {
+    const pin = searchAnchorPin;
+    if (!pin || renderedSource !== SEARCH_SCROLL_KEY || !elements.content) return;
+    const card = searchCards().find(el => el.dataset.id === pin.id);
+    if (!card) {
+      searchAnchorPin = null;
+      return;
+    }
+    const delta = card.getBoundingClientRect().top - elements.content.getBoundingClientRect().top + pin.offset;
+    if (delta !== 0) elements.content.scrollTop += delta;
+  }
+
+  function scheduleSearchAnchorAlign() {
+    if (!searchAnchorPin || searchAnchorFrame !== null) return;
+    searchAnchorFrame = requestAnimationFrame(() => {
+      searchAnchorFrame = null;
+      alignToSearchAnchor();
+    });
+  }
+
+  function releaseSearchAnchor() {
+    searchAnchorPin = null;
+  }
+
+  /** 搜索词（结果态连同位置）跨弹窗开关保留；写失败只影响下次打开，不打断当前浏览。 */
+  async function persistSearch(query, position = null) {
     try {
-      if (query) await chrome.storage.local.set({ [SEARCH_STORAGE_KEY]: { query } });
+      if (query) await chrome.storage.local.set({ [SEARCH_STORAGE_KEY]: Object.assign({ query }, position) });
       else await chrome.storage.local.remove(SEARCH_STORAGE_KEY);
     } catch (e) {
       console.warn('[ShortScraping] 保存搜索词失败:', e);
